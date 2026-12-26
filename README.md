@@ -115,6 +115,28 @@ Conversation Relay needs a paid Twilio account. It doesn't work on a trial accou
 | `AGENT_MODEL` | the Claude model | `claude-opus-5-6` |
 | `HOST`, `PORT` | where the server listens | `127.0.0.1`, `8080` |
 
+## How it fits together
+
+```mermaid
+flowchart TB
+    caller(["Caller on the phone"]) <--> twilio["Twilio Conversation Relay<br/>speech to text and back"]
+    visitor(["Visitor on the website"]) <--> widget["Chat window"]
+    twilio <-->|WebSocket| talk
+    widget <-->|HTTPS| talk
+    subgraph server["One Python server"]
+        talk["One conversation<br/>interruptions, time limits, ending"]
+        rules["Fixed rules on both sides of the model<br/>emergencies, prices, promises"]
+        model["Claude, called over its API<br/>chooses the words"]
+        desk["Desk<br/>free times, bookings, messages"]
+        talk <--> rules <--> model
+        model <-->|tools| desk
+        desk <--> db[("SQLite")]
+    end
+    db <-->|in the background| google["Google Calendar"]
+    db -->|in the background| sms["Text message, optional"]
+    db --> owner(["Owner's page"])
+```
+
 ## Code
 
 | File | Job |
