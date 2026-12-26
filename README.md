@@ -56,6 +56,8 @@ Set `DEMO_PHONE=1`, `CHAT=1` and `OWNER_PASSWORD`, then start it:
 
 The tests need no key and no network: `python -m pytest`.
 
+To put it on a server, see [docs/DEPLOY.md](docs/DEPLOY.md).
+
 ## Put the chat on a website
 
 1. Put the server behind an `https` address and set `CHAT=1`.

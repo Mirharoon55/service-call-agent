@@ -46,6 +46,26 @@ def _tag(outcome: str) -> str:
     return f'<span class="tag{kind}">{e(outcome)}</span>'
 
 
+def _sec(ms: int) -> str:
+    return f"{ms / 1000:.1f} s"
+
+
+def _p95(values: list[int]) -> int:
+    ordered = sorted(values)
+    return ordered[max(0, (len(ordered) * 95 + 99) // 100 - 1)]
+
+
+def _turn_line(rows: list, sounds: list[int], words: list[int]) -> str:
+    if not rows:
+        return ""
+    def pair(values: list[int]) -> str:
+        if not values:
+            return "median –, 95th percentile –"
+        return f"median {_sec(median(values))}, 95th percentile {_sec(_p95(values))}"
+    return (f'<p class="soft">{len(rows)} turns in the last 7 days: first sound {pair(sounds)}; '
+            f'first words {pair(words)}.</p>')
+
+
 def owner_page(desk: Desk, trouble: str = "") -> str:
     q = lambda sql, *a: desk.db.execute(sql, a).fetchall()
     now = desk.now()
@@ -53,6 +73,9 @@ def owner_page(desk: Desk, trouble: str = "") -> str:
     calls = q("SELECT * FROM calls WHERE started >= ? ORDER BY started DESC, rowid DESC LIMIT 200", week)
     booked = q("SELECT COUNT(*) n FROM visits WHERE made_at >= ? AND status = 'booked'", week)[0]["n"]
     waits = [r["wait_ms"] for r in q("SELECT wait_ms FROM lines WHERE at >= ? AND wait_ms IS NOT NULL", week)]
+    turns = q("SELECT first_sound_ms, first_words_ms FROM turn_times WHERE at >= ?", week)
+    sounds = [r["first_sound_ms"] for r in turns if r["first_sound_ms"] is not None]
+    words = [r["first_words_ms"] for r in turns if r["first_words_ms"] is not None]
     leads = q("SELECT * FROM leads WHERE done = 0 ORDER BY why IN ('gas alarm','urgent') DESC, id DESC")
     visits = q("SELECT * FROM visits WHERE status = 'booked' AND day >= ? ORDER BY day, start, tech",
                now.date().isoformat())
@@ -60,6 +83,7 @@ def owner_page(desk: Desk, trouble: str = "") -> str:
     figures = "".join(f"<div><b>{n}</b>{t}</div>" for n, t in (
         (len(calls), "calls and chats in 7 days"), (booked, "visits booked"), (len(leads), "to call back"),
         (wait, "until the first word")))
+    turn_line = _turn_line(turns, sounds, words)
 
     lead_rows = "".join(
         f'<div class="row"><div class="top"><b>{e(l["name"]) or "No name"}</b>{_tag(l["why"])}</div>'
@@ -90,7 +114,7 @@ def owner_page(desk: Desk, trouble: str = "") -> str:
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Calls - {e(desk.b.name)}</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>{STYLE}</style></head><body><main>
 <header><h1>{e(desk.b.name)}</h1><span>{now:%A}, {now:%B} {now.day}, {clock(f'{now:%H:%M}')}</span></header>
-{f'<p class="box trouble">{e(trouble)}</p>' if trouble else ""}<div class="figures">{figures}</div>
+{f'<p class="box trouble">{e(trouble)}</p>' if trouble else ""}<div class="figures">{figures}</div>{turn_line}
 <div class="two"><section class="box"><h2>Call back</h2>{lead_rows}</section>
 <section class="box"><h2>Diary</h2>{diary or '<p class="soft">No visits yet.</p>'}</section></div>
 <section class="box"><h2>Calls and chats</h2>{call_rows or '<p class="soft">No calls yet.</p>'}</section>

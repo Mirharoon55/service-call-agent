@@ -86,6 +86,7 @@ class CallSession:
         return True
 
     async def _prompt(self, said: str) -> None:
+        arrived = time.monotonic()
         if self._task and not self._task.done():  # they kept talking before we answered
             sent = " ".join(self._sent)
             await self._stop_answer()
@@ -95,17 +96,18 @@ class CallSession:
         if self._answers > MAX_ANSWERS:
             await self._close(self.talk.to_office("We've been talking for a while."))
             return
-        self._task = asyncio.create_task(self._answer(said))
+        self._task = asyncio.create_task(self._answer(said, arrived))
 
-    async def _answer(self, said: str) -> None:
-        began, wait_ms, self._sent = time.monotonic(), None, []
-        filler = asyncio.create_task(self._filler())
+    async def _answer(self, said: str, arrived: float) -> None:
+        times = {"sound": None, "words": None}
+        wait_ms, self._sent = None, []
+        filler = asyncio.create_task(self._filler(arrived, times))
         cut = True
         try:
             async with aclosing(self.talk.answer(said)) as sentences:  # closes the model stream at once
                 async for sentence in sentences:
                     if wait_ms is None:
-                        wait_ms = round((time.monotonic() - began) * 1000)
+                        wait_ms = self._mark(times, arrived, True)
                         filler.cancel()
                     self._sent.append(sentence)
                     await self._send({"type": "text", "token": sentence + " ", "last": False})
@@ -114,6 +116,8 @@ class CallSession:
             if self.talk.ending:
                 self._log(self._sent, wait_ms, False)
                 self._sent = []
+                if wait_ms is None:
+                    wait_ms = self._mark(times, arrived, True)
                 await self._close(self.talk.ending)
             else:
                 await self._send({"type": "text", "token": "", "last": True})
@@ -121,18 +125,31 @@ class CallSession:
             raise
         except Exception:
             log.exception("the answer failed")
+            if wait_ms is None:
+                wait_ms = self._mark(times, arrived, True)
             await self._close(self.talk.to_office("Sorry, I have a technical problem."))
         finally:
             filler.cancel()
             self._log(self._sent, wait_ms, cut)
+            if times["sound"] is not None:  # cut off before anything was said: nothing to measure
+                self.desk.turn_time(self.talk.caller.call_id, times["sound"], times["words"])
+
+    def _mark(self, times: dict, arrived: float, words: bool = False) -> int:
+        ms = round((time.monotonic() - arrived) * 1000)
+        if times["sound"] is None:
+            times["sound"] = ms
+        if words:
+            times["words"] = ms
+        return ms
 
     def _log(self, sentences: list[str], wait_ms: int | None, cut: bool) -> None:
         if sentences:
             text = " ".join(sentences) + (" (cut off)" if cut else "")
             self.desk.line(self.talk.caller.call_id, "assistant", text, wait_ms)
 
-    async def _filler(self) -> None:
+    async def _filler(self, arrived: float, times: dict) -> None:
         await asyncio.sleep(FILLER_AFTER)
+        self._mark(times, arrived)
         await self._send({"type": "text", "token": "One moment. ", "last": False})
 
     async def _stop_answer(self) -> None:

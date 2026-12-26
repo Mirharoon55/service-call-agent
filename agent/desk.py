@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS lines(
 CREATE TABLE IF NOT EXISTS leads(
   id INTEGER PRIMARY KEY, call_id TEXT NOT NULL, at TEXT NOT NULL, name TEXT NOT NULL,
   phone TEXT NOT NULL, what TEXT NOT NULL, why TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS turn_times(
+  call_id TEXT NOT NULL, at TEXT NOT NULL, first_sound_ms INTEGER, first_words_ms INTEGER);
 CREATE INDEX IF NOT EXISTS lines_call ON lines(call_id);
 """
 
@@ -298,6 +300,10 @@ class Desk:
     def line(self, call_id: str, who: str, text: str, wait_ms: int | None = None) -> None:
         self.db.execute("INSERT INTO lines VALUES(?,?,?,?,?)", (call_id, self._stamp(), who, text, wait_ms))
 
+    def turn_time(self, call_id: str, first_sound_ms: int | None, first_words_ms: int | None) -> None:
+        self.db.execute("INSERT INTO turn_times(call_id,at,first_sound_ms,first_words_ms) VALUES(?,?,?,?)",
+                        (call_id, self._stamp(), first_sound_ms, first_words_ms))
+
     def end_call(self, caller: Caller, reason: str | None, closing: str = "") -> str:
         """Every call ends with a result. One that leads to nothing becomes a lead for the office."""
         outcome = ("gas alarm" if reason == "gas" else "urgent" if reason == "on_call"
@@ -319,5 +325,6 @@ class Desk:
     def forget_old(self) -> int:
         limit = (self.now() - timedelta(days=self.b.keep_days)).isoformat(timespec="seconds")
         self.db.execute("DELETE FROM lines WHERE at < ?", (limit,))
+        self.db.execute("DELETE FROM turn_times WHERE at < ?", (limit,))
         self.db.execute("DELETE FROM calls WHERE started < ?", (limit,))
         return self.db.execute("DELETE FROM leads WHERE at < ? AND done = 1", (limit,)).rowcount
