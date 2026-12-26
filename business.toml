@@ -1,0 +1,77 @@
+# Everything that changes from one company to the next is in this file.
+# The company, people and phone numbers below are made up.
+
+name = "Maple Street Plumbing and Heating"
+timezone = "America/New_York"
+office_phone = "+16145550100"     # a person answers here during office_hours
+on_call_phone = "+16145550111"    # gas or carbon monoxide calls go here, day and night
+office_hours = { mon = "08:00-17:00", tue = "08:00-17:00", wed = "08:00-17:00", thu = "08:00-17:00", fri = "08:00-17:00" }
+
+greeting = "Hi, this is the automated assistant of Maple Street Plumbing and Heating. This call is written down so the team can help you. What's going on?"
+
+areas = ["43201", "43202", "43206", "43209", "43212", "43214", "43215", "43221"]
+
+notice_hours = 2      # the earliest visit starts this long after the call
+days_ahead = 14       # how far ahead the diary is open
+visits_per_phone = 3  # one phone number can hold this many open visits
+keep_days = 90        # older call texts are deleted at every start
+
+# Arrival windows per weekday. A technician does one job per window.
+[windows]
+mon = ["08:00-10:00", "10:00-12:00", "13:00-15:00", "15:00-17:00"]
+tue = ["08:00-10:00", "10:00-12:00", "13:00-15:00", "15:00-17:00"]
+wed = ["08:00-10:00", "10:00-12:00", "13:00-15:00", "15:00-17:00"]
+thu = ["08:00-10:00", "10:00-12:00", "13:00-15:00", "15:00-17:00"]
+fri = ["08:00-10:00", "10:00-12:00", "13:00-15:00", "15:00-17:00"]
+sat = ["08:00-10:00", "10:00-12:00"]
+
+# length = how many windows in a row the job takes. price = whole US dollars.
+[services.blocked_drain]
+label = "blocked drain or toilet"
+skill = "plumbing"
+length = 1
+price = 89
+price_note = "for the visit; the technician gives the full price before starting any work"
+
+[services.leak]
+label = "leak or broken pipe"
+skill = "plumbing"
+length = 1
+price = 89
+price_note = "for the visit; the technician gives the full price before starting any work"
+
+[services.water_heater]
+label = "water heater repair or replacement"
+skill = "plumbing"
+length = 2
+price = 89
+price_note = "for the visit; the technician gives the full price before starting any work"
+
+[services.no_heat]
+label = "heating that does not work"
+skill = "heating"
+length = 1
+price = 119
+price_note = "for the visit; the technician gives the full price before starting any work"
+
+[services.heating_service]
+label = "yearly heating service"
+skill = "heating"
+length = 1
+price = 149
+price_note = "for the whole service, with no parts included"
+
+[[technicians]]
+name = "Dana"
+skills = ["plumbing"]
+days = ["mon", "tue", "wed", "thu", "fri"]
+
+[[technicians]]
+name = "Luis"
+skills = ["plumbing", "heating"]
+days = ["mon", "tue", "thu", "fri", "sat"]
+
+[[technicians]]
+name = "Priya"
+skills = ["heating"]
+days = ["mon", "wed", "thu", "fri"]
