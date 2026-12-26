@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chat with us</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--ink:#1d2624;--soft:#5d6a66;--line:#d9dfdc;--bg:#f3f5f4;--card:#fff;--copper:#a8480f}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--card);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:12px 8px 12px 18px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;line-height:1.3;margin:0;flex:1}
+h1 span{display:block;font-weight:400;font-size:14px;color:var(--soft)}
+#talk{flex:1;min-height:0;overflow:auto;padding:18px;background:var(--bg)}
+.say{max-width:85%;width:fit-content;margin:0 0 10px;padding:9px 14px;border-radius:14px;overflow-wrap:anywhere;white-space:pre-wrap}
+.assistant{background:var(--card);border:1px solid var(--line);border-bottom-left-radius:4px}
+.caller{background:var(--copper);color:#fff;margin-left:auto;border-bottom-right-radius:4px}
+.note{color:var(--soft);font-size:14px;text-align:center;margin:14px 0}
+a{color:inherit;font-weight:600;white-space:nowrap}
+#wait{color:var(--soft);font-size:14px;min-height:24px;padding:4px 18px 0;background:var(--bg)}
+form{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
+button,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:10px 14px}
+textarea{flex:1;min-width:0;resize:none;height:46px}
+button{cursor:pointer;font-weight:600}
+#send{background:var(--copper);border-color:var(--copper);color:#fff}
+#send:disabled{opacity:.45;cursor:default}
+#close{border:0;font-size:22px;line-height:1;width:44px;height:44px;padding:0}
+#again{margin:12px auto;display:block}
+:focus-visible{outline:2px solid var(--copper);outline-offset:2px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1><b id="name">Chat with us</b><span>Automated assistant</span></h1>
+  <button id="close" aria-label="Close the chat" hidden>&times;</button>
+</header>
+<div id="talk" role="log" aria-live="polite" tabindex="0" aria-label="The chat"></div>
+<div id="wait" role="status"></div>
+<form id="form">
+  <textarea id="text" maxlength="1000" placeholder="Write a message" aria-label="Your message"></textarea>
+  <button id="send">Send</button>
+</form>
+<button id="again" hidden>Start a new chat</button>
+<script>
+const $ = id => document.getElementById(id);
+const PHONE = /\(\d{3}\) \d{3}-\d{4}|\b911\b/g;
+// The browser may refuse storage inside a frame. Then the chat works, but not across two pages.
+const store = {
+  get() { try { return sessionStorage.getItem('chat') || ''; } catch { return ''; } },
+  set(v) { try { v ? sessionStorage.setItem('chat', v) : sessionStorage.removeItem('chat'); } catch {} },
+};
+let key = store.get(), count = 0, office = '', busy = false, last = null;
+
+function add(who, text) {
+  let p = last;
+  if (who === 'note' || !p || p.dataset.who !== who || who === 'caller') {
+    p = last = document.createElement('p');
+    p.className = who === 'note' ? 'note' : 'say ' + who;
+    p.dataset.who = who;
+    $('talk').append(p);
+  } else p.append(' ');
+  let from = 0;  // text only, never HTML; a phone number becomes a link
+  for (const m of text.matchAll(PHONE)) {
+    p.append(text.slice(from, m.index));
+    const a = document.createElement('a');
+    a.href = 'tel:' + m[0].replace(/\D/g, '');
+    a.textContent = m[0];
+    p.append(a);
+    from = m.index + m[0].length;
+  }
+  p.append(text.slice(from));
+  $('talk').scrollTop = $('talk').scrollHeight;
+}
+function setBusy(on) {
+  busy = on;
+  $('send').disabled = on;
+  $('wait').textContent = on ? 'Writing…' : '';
+}
+function ended() {
+  $('form').hidden = true;
+  $('again').hidden = false;
+  add('note', 'This chat has ended.');
+}
+async function read(reply) {
+  const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = '', state = null;
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    const rows = (rest + value).split('\n');
+    rest = rows.pop();
+    for (const row of rows) {
+      const m = JSON.parse(row);
+      if ('text' in m) { count++; add(m.who, m.text); } else state = m;
+    }
+  }
+  if (!state) throw new Error('the answer broke off');
+  if (state.over) ended();
+}
+async function load() {
+  const reply = await fetch('/chat/lines', {headers: key ? {'X-Chat': key} : {}});
+  if (!reply.ok) throw new Error(reply.status);
+  const c = await reply.json();
+  const lost = key && !c.found;  // the server was restarted, or the chat is too old
+  if (lost) {
+    store.set(key = '');
+    if (count) return ended();  // keep the lines: a visit code may be in them
+  }
+  $('name').textContent = c.name;
+  office = c.phone.replace(/^\+1(\d{3})(\d{3})(\d{4})$/, '($1) $2-$3');
+  $('talk').replaceChildren();
+  last = null;
+  $('form').hidden = false;
+  $('again').hidden = true;
+  c.lines.forEach(l => add(l.who, l.text));
+  count = c.lines.length;
+  if (lost) add('note', 'Your earlier chat has ended. This is a new one.');
+  if (c.over) return ended();
+  if (c.busy) {
+    const more = await fetch('/chat/follow?at=' + count, {headers: {'X-Chat': key}});
+    if (!more.ok) throw new Error(more.status);
+    await read(more);
+  }
+}
+// Loads the chat again until it works: after a page change, and after the connection was lost.
+async function sync() {
+  setBusy(true);
+  for (let wait = 1000; ; wait = Math.min(wait * 2, 15000)) {
+    try { await load(); break; } catch {
+      $('wait').textContent = 'No connection. Trying again…';
+      await new Promise(r => setTimeout(r, wait));
+    }
+  }
+  setBusy(false);
+}
+async function send(text) {
+  setBusy(true);
+  let reply;
+  try {
+    reply = await fetch('/chat/say', {method: 'POST', body: new URLSearchParams({text}), headers: key ? {'X-Chat': key} : {}});
+  } catch {
+    if (key) return sync();  // it may have arrived; the server knows
+    setBusy(false);
+    add('note', 'Your message did not get through. Please send it again.');
+    return;
+  }
+  if (reply.ok) {
+    if (!key) store.set(key = reply.headers.get('X-Chat'));
+    $('text').value = '';
+    add('caller', text);
+    count++;
+    try { await read(reply); } catch { return sync(); }
+  } else if (reply.status === 404) {
+    ended();
+  } else if (reply.status === 409) {
+    return sync();
+  } else {
+    add('note', `The chat is not available right now. Please call us: ${office}`);
+  }
+  setBusy(false);
+}
+$('form').onsubmit = e => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (text && !busy) send(text);
+  $('text').focus();
+};
+$('text').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); }
+};
+$('again').onclick = async () => { store.set(key = ''); await sync(); $('text').focus(); };
+if (parent !== window) {
+  const close = () => parent.postMessage('service-chat-close', '*');  // says nothing about the visitor
+  $('close').hidden = false;
+  $('close').onclick = close;
+  addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  addEventListener('message', e => { if (e.source === parent && e.data === 'service-chat-open') $('text').focus(); });
+}
+sync();
+</script>
+</body>
+</html>

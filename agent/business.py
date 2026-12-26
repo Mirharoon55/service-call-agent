@@ -27,6 +27,7 @@ class Technician:
     name: str
     skills: tuple[str, ...]
     days: tuple[str, ...]
+    calendar: str = ""  # the id of a Google calendar, if this technician has one
 
 
 class Business:
@@ -34,6 +35,9 @@ class Business:
         self.name: str = data["name"]
         self.zone = ZoneInfo(data["timezone"])
         self.greeting: str = data["greeting"]
+        self.chat_greeting: str = data.get("chat_greeting") or (
+            f"Hi, this is the automated assistant of {self.name}. This chat is saved so the team can help you. "
+            "What's going on?")
         self.office_phone: str = data["office_phone"]
         self.on_call_phone: str = data["on_call_phone"]
         self.office_hours: dict[str, str] = data["office_hours"]
@@ -45,7 +49,7 @@ class Business:
         self._windows: dict[str, list[str]] = data["windows"]
         self.services = {k: Service(key=k, **v) for k, v in data["services"].items()}
         self.technicians = [
-            Technician(t["name"], tuple(t["skills"]), tuple(t["days"])) for t in data["technicians"]
+            Technician(t["name"], tuple(t["skills"]), tuple(t["days"]), t.get("calendar", "")) for t in data["technicians"]
         ]
         self._check()
 
@@ -70,6 +74,9 @@ class Business:
     def windows(self, day: date) -> list[tuple[str, str]]:
         return [tuple(w.split("-")) for w in self._windows.get(DAYS[day.weekday()], [])]
 
+    def moment(self, day: date, hhmm: str) -> datetime:
+        return datetime.fromisoformat(f"{day} {hhmm}").replace(tzinfo=self.zone)
+
     def office_open(self, now: datetime) -> bool:
         hours = self.office_hours.get(DAYS[now.weekday()])
         if not hours:
@@ -87,6 +94,11 @@ def clock(hhmm: str) -> str:
     h, m = map(int, hhmm.split(":"))
     minutes = f":{m:02d}" if m else ""
     return f"{h % 12 or 12}{minutes} {'AM' if h < 12 else 'PM'}"
+
+
+def shown(phone: str) -> str:
+    """'+16145550100' -> '(614) 555-0100'"""
+    return f"({phone[2:5]}) {phone[5:8]}-{phone[8:]}" if len(phone) == 12 else phone
 
 
 def spoken(day: date, start: str, end: str) -> str:

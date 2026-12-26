@@ -7,8 +7,9 @@ import re
 from .business import Business
 from .desk import Caller
 
-GAS_CLOSING = ("Please leave the building now. Don't touch any switches, and don't light anything. "
-               "Once you are outside, call 911. I'm connecting you to our on-call technician.")
+LEAVE = ("Please leave the building now. Don't touch any switches, and don't light anything. "
+         "Once you are outside, call 911.")
+GAS_CLOSING = f"{LEAVE} I'm connecting you to our on-call technician."
 
 _GAS = re.compile(
     r"\b(smell\w*|stink\w*|odou?r|leak\w*|hiss\w*)\b[^.?!]{0,40}\bgas\b"

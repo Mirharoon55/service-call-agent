@@ -8,6 +8,7 @@ on_call_phone = "+16145550111"    # gas or carbon monoxide calls go here, day an
 office_hours = { mon = "08:00-17:00", tue = "08:00-17:00", wed = "08:00-17:00", thu = "08:00-17:00", fri = "08:00-17:00" }
 
 greeting = "Hi, this is the automated assistant of Maple Street Plumbing and Heating. This call is written down so the team can help you. What's going on?"
+chat_greeting = "Hi, this is the automated assistant of Maple Street Plumbing and Heating. This chat is saved so the team can help you. What's going on?"
 
 areas = ["43201", "43202", "43206", "43209", "43212", "43214", "43215", "43221"]
 
@@ -61,10 +62,12 @@ length = 1
 price = 149
 price_note = "for the whole service, with no parts included"
 
+# calendar = the id of a Google calendar (optional, see the README). Visits go into it, and entries in it block times.
 [[technicians]]
 name = "Dana"
 skills = ["plumbing"]
 days = ["mon", "tue", "wed", "thu", "fri"]
+# calendar = "...@group.calendar.google.com"
 
 [[technicians]]
 name = "Luis"

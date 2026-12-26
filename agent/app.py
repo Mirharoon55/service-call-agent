@@ -1,7 +1,9 @@
-"""The web side: Twilio's requests, the websocket, the owner's page and the browser phone."""
+"""The web side: Twilio's requests, the websocket, the website chat, the owner's page and the browser phone."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import secrets
 import time
@@ -9,8 +11,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
+import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from twilio.request_validator import RequestValidator
 from twilio.twiml.voice_response import Connect, VoiceResponse
@@ -18,7 +21,9 @@ from twilio.twiml.voice_response import Connect, VoiceResponse
 from .brain import Brain
 from .business import Business
 from .call import CallSession
+from .chat import MAX_TEXT, Chats, TooMany
 from .desk import Desk, tidy_phone
+from .google_calendar import Calendars
 from .owner import owner_page
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,7 +54,8 @@ class Tickets:
         return found[1]
 
 
-def create_app(desk: Desk | None = None, brain: Brain | None = None) -> FastAPI:
+def create_app(desk: Desk | None = None, brain: Brain | None = None,
+               google: httpx.AsyncClient | None = None) -> FastAPI:
     business = desk.b if desk else Business.load(os.getenv("BUSINESS_FILE", ROOT / "business.toml"))
     desk = desk or Desk(business, os.getenv("DATABASE", "calls.db"))
     tickets = Tickets()
@@ -59,12 +65,28 @@ def create_app(desk: Desk | None = None, brain: Brain | None = None) -> FastAPI:
     demo_phone = os.getenv("DEMO_PHONE") == "1"
     demo_left = {"calls": int(os.getenv("DEMO_CALLS", "50"))}
 
+    chat_on = os.getenv("CHAT") == "1"
+    # The websites that may show the chat in a frame, separated by spaces.
+    chat_sites = " ".join(["'self'", *os.getenv("CHAT_SITES", "").replace(",", " ").split()])
+    calendars = Calendars(desk, os.getenv("GOOGLE_KEY_FILE", ""), google)
+    chats: Chats | None = None
+
     @asynccontextmanager
     async def life(_: FastAPI):
-        nonlocal brain
+        nonlocal brain, chats
         brain = brain or Brain(business, desk)
+        chats = Chats(brain, int(os.getenv("CHATS_PER_HOUR", "6")), int(os.getenv("CHATS_PER_DAY", "200")))
         desk.forget_old()
+        jobs = [asyncio.create_task(chats.tidy_forever())]
+        if calendars.on:
+            await calendars.first_look()
+            jobs.append(asyncio.create_task(calendars.run()))
         yield
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await chats.close()
+        await calendars.close()
 
     app = FastAPI(title=f"Phone agent of {business.name}", lifespan=life, docs_url=None, redoc_url=None,
                   openapi_url=None)
@@ -158,7 +180,7 @@ def create_app(desk: Desk | None = None, brain: Brain | None = None) -> FastAPI:
 
     @app.get("/owner", dependencies=[Depends(owner)])
     async def owner_view() -> HTMLResponse:
-        return HTMLResponse(owner_page(desk), headers={"Cache-Control": "no-store"})
+        return HTMLResponse(owner_page(desk, calendars.trouble()), headers={"Cache-Control": "no-store"})
 
     @app.post("/owner/leads/{lead_id}/done", dependencies=[Depends(owner)])
     async def lead_done(lead_id: int, request: Request) -> Response:
@@ -167,6 +189,66 @@ def create_app(desk: Desk | None = None, brain: Brain | None = None) -> FastAPI:
             raise HTTPException(403)
         desk.db.execute("UPDATE leads SET done = 1 WHERE id = ?", (lead_id,))
         return RedirectResponse("/owner", 303)
+
+    # ---------- the website chat ----------
+
+    if chat_on:
+        @app.get("/chat")
+        async def chat_page() -> FileResponse:
+            return FileResponse(ROOT / "static" / "chat.html", headers={
+                "Content-Security-Policy": f"frame-ancestors {chat_sites}", "Cache-Control": "no-cache"})
+
+        @app.get("/chat.js")
+        async def chat_script() -> FileResponse:
+            return FileResponse(ROOT / "static" / "chat.js", media_type="text/javascript",
+                                headers={"Cache-Control": "max-age=3600"})
+
+        @app.get("/chat/lines")
+        async def chat_lines(request: Request) -> dict:
+            """What the page shows when it opens: the running chat, or only the greeting."""
+            chat = chats.get(request.headers.get("X-Chat", ""))
+            hello = {"name": business.name, "phone": business.office_phone}
+            if not chat:
+                return {**hello, "found": False, "over": False, "busy": False,
+                        "lines": [{"who": "assistant", "text": business.chat_greeting}]}
+            return {**hello, "found": True, "over": chat.over, "busy": chat.busy, "lines": chat.lines}
+
+        @app.get("/chat/follow")
+        async def chat_follow(request: Request, at: int = 0) -> StreamingResponse:
+            """The rest of an answer that was still being written when the visitor changed the page."""
+            if not (chat := chats.get(request.headers.get("X-Chat", ""))):
+                raise HTTPException(404, "This chat has ended.")
+            return stream(chat, max(at, 0))
+
+        @app.post("/chat/say")
+        async def chat_say(request: Request, text: str = Form(max_length=MAX_TEXT)) -> StreamingResponse:
+            key, text = request.headers.get("X-Chat", ""), text.strip()
+            if not text:
+                raise HTTPException(422, "The message is empty.")
+            if not key:
+                try:
+                    key, chat = chats.open(request.client.host if request.client else "")
+                except TooMany:
+                    raise HTTPException(429, "Too many chats right now.") from None
+            elif not (chat := chats.get(key)) or chat.over:
+                raise HTTPException(404, "This chat has ended.")
+            elif chat.busy:
+                raise HTTPException(409, "The last answer is still being written.")
+            at = len(chat.lines) + 1  # the page shows the visitor's own line by itself
+            chat.say(text)
+            return stream(chat, at, {"X-Chat": key})
+
+        def stream(chat, at: int, headers: dict | None = None) -> StreamingResponse:
+            async def rows() -> AsyncIterator[str]:
+                async for line in chat.follow(at):
+                    yield json.dumps(line) + "\n"
+            return StreamingResponse(rows(), media_type="application/x-ndjson", headers={
+                **(headers or {}), "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    if chat_on and demo_phone:
+        @app.get("/site")
+        async def demo_site() -> FileResponse:
+            return FileResponse(ROOT / "static" / "site.html")
 
     # ---------- the browser phone, for trying it without a phone number ----------
 

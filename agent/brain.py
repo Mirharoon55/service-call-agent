@@ -11,9 +11,9 @@ from typing import AsyncIterator
 
 import anthropic
 
-from .business import Business
+from .business import Business, shown
 from .desk import Caller, Desk
-from .safety import GAS_CLOSING, Sentences, check_sentence, is_gas_alarm
+from .safety import GAS_CLOSING, LEAVE, Sentences, check_sentence, is_gas_alarm
 from .tools import input_error, tool_list
 
 log = logging.getLogger("agent")
@@ -27,13 +27,24 @@ class Ending:
     closing: str  # the last words, spoken after the conversation has closed
 
 
-def system_prompt(b: Business) -> str:
+PHONE = ("""You answer the phone for {name}. Your words are read out by a voice, and the caller's words reach you as text that can contain hearing mistakes.""",
+         "- Plain spoken English. No lists, no symbols, no emoji. Write prices as $89.",
+         "ask for the name, and for the house number and street.",
+         "Say only prices from the list above")
+CHAT = ("""You answer the chat on the website of {name}. The visitor reads your words on a small window, often on a phone.""",
+        "- Plain English. No lists, no markdown, no emoji. Write prices as $89.",
+        "ask for the name, the house number and street, and a 10-digit phone number.",
+        "You can't see who is writing: never say whether a name, number or address is a customer of ours. Say only prices from the list above")
+
+
+def system_prompt(b: Business, web: bool = False) -> str:
+    who, style, details, prices = CHAT if web else PHONE
     services = "\n".join(f"- {s.key}: {s.label}, ${s.price} {s.price_note}" for s in b.services.values())
-    return f"""You answer the phone for {b.name}. Your words are read out by a voice, and the caller's words reach you as text that can contain hearing mistakes.
+    return f"""{who.format(name=b.name)}
 
 How to talk:
 - One or two short sentences, then let the caller speak. Ask one question at a time.
-- Plain spoken English. No lists, no symbols, no emoji. Write prices as $89.
+{style}
 - If you didn't understand, say so and ask again. Never guess a name, a street or a number.
 - If asked, say that you are an automated assistant.
 
@@ -41,11 +52,11 @@ What you do:
 1. Find out what is wrong and which service fits:
 {services}
 2. Ask for the ZIP code, then use find_times and offer the times it returns.
-3. When a time is chosen, ask for the name, and for the house number and street. Read the address back. After a yes, use book_visit.
+3. When a time is chosen, {details} Read the address back. After a yes, use book_visit.
 4. Ask if there is anything else. If not, use hang_up.
 
 Rules:
-- Say only prices from the list above, and never estimate the cost of a repair.
+- {prices}, and never estimate the cost of a repair.
 - Name only times that find_times returned. Nobody comes sooner than those times.
 - For a heating problem, ask once whether they smell gas or have a carbon monoxide alarm sounding.
 - If water is running, first tell them to close the main water valve.
@@ -60,12 +71,12 @@ class Brain:
         self.b, self.desk = business, desk
         self.client = client or anthropic.AsyncAnthropic(max_retries=1, timeout=20)
         self.model = model or os.getenv("AGENT_MODEL", "claude-opus-5-6")
-        self.system = system_prompt(business)
-        self.tools = tool_list(business)
-        self.schemas = {t["name"]: t["input_schema"] for t in self.tools}
+        self.system = {web: system_prompt(business, web) for web in (False, True)}
+        self.tools = {web: tool_list(business, web) for web in (False, True)}
+        self.schemas = {web: {t["name"]: t["input_schema"] for t in tools} for web, tools in self.tools.items()}
         self.options: dict = {}
         if os.getenv("AGENT_PLAIN_API") != "1":  # set it for other servers that speak the same API
-            self.tools = [{**t, "eager_input_streaming": True} for t in self.tools]
+            self.tools = {web: [{**t, "eager_input_streaming": True} for t in tools] for web, tools in self.tools.items()}
             self.options = {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
                             "cache_control": {"type": "ephemeral"}}
 
@@ -79,7 +90,9 @@ class Talk:
     def __init__(self, brain: Brain, caller: Caller):
         self.brain, self.caller = brain, caller
         now = brain.desk.now()
-        self._note = (f"[Call started {now:%A} {now:%Y-%m-%d %H:%M}. Caller's number: {caller.phone or 'hidden'}. "
+        self._note = (f"[Chat started {now:%A} {now:%Y-%m-%d %H:%M}. The visitor has already read this greeting: "
+                      f"\"{brain.b.chat_greeting}\"]" if caller.web else
+                      f"[Call started {now:%A} {now:%Y-%m-%d %H:%M}. Caller's number: {caller.phone or 'hidden'}. "
                       f"The caller has already heard this greeting: \"{brain.b.greeting}\"]")
         self.messages: list[dict] = []
         self.last_answer = ""
@@ -96,7 +109,7 @@ class Talk:
         self.messages.append({"role": "user", "content": f"{self._note}\n{said}".strip()})
         self._note = ""
         if is_gas_alarm(said, last):
-            self.ending = Ending("gas", GAS_CLOSING)
+            self.ending = self._gas()
             return
         try:
             async with aclosing(self._rounds()) as sentences:
@@ -114,8 +127,8 @@ class Talk:
             cutter = Sentences()
             try:
                 async with self.brain.client.messages.stream(
-                        model=self.brain.model, max_tokens=4000, system=self.brain.system,
-                        tools=self.brain.tools, messages=self.messages, **self.brain.options) as stream:
+                        model=self.brain.model, max_tokens=4000, system=self.brain.system[self.caller.web],
+                        tools=self.brain.tools[self.caller.web], messages=self.messages, **self.brain.options) as stream:
                     async for event in stream:
                         if event.type == "text":
                             for s in cutter.add(event.text):
@@ -145,7 +158,7 @@ class Talk:
                     answer = self._run(block.name, block.input)
                     if answer.get("say"):
                         say.append(answer["say"])
-                        answer = {**answer, "note": "The text in 'say' is being read to the caller. Don't repeat it."}
+                        answer = {**answer, "note": "The caller gets the text in 'say' from us. Don't repeat it."}
                     results.append({"type": "tool_result", "tool_use_id": block.id, "content": json.dumps(answer)})
             self.messages.append({"role": "assistant", "content": message.content})
             self.messages.append({"role": "user", "content": results})
@@ -155,8 +168,17 @@ class Talk:
                 return
         self.ending = self.to_office("A person can help you better with that.")
 
+    def _gas(self) -> Ending:
+        b = self.brain.b
+        return Ending("gas", f"{LEAVE} Then call our on-call technician at {shown(b.on_call_phone)}."
+                      if self.caller.web else GAS_CLOSING)
+
     def to_office(self, first: str) -> Ending:
-        if self.brain.b.office_open(self.brain.desk.now()):
+        b, is_open = self.brain.b, self.brain.b.office_open(self.brain.desk.now())
+        if self.caller.web:  # nobody can be connected from a chat, so it shows the number
+            return Ending("person", f"{first} Please call the office at {shown(b.office_phone)}"
+                          + ("." if is_open else f" when we open. If water is running, call {shown(b.on_call_phone)} now."))
+        if is_open:
             return Ending("person", f"{first} I'm connecting you to the office.")
         return Ending("call_back", f"{first} The office is closed now, but we have your number and will call you back.")
 
@@ -167,14 +189,16 @@ class Talk:
         return instead or sentence
 
     def _run(self, name: str, data: dict) -> dict:
-        schema = self.brain.schemas.get(name)
+        schema = self.brain.schemas[self.caller.web].get(name)
         if schema is None:
             return {"ok": False, "why": "There is no such tool."}
         if error := input_error(schema, data):
             return {"ok": False, "why": error}
         if name == "gas_alarm":
-            self.ending = Ending("gas", GAS_CLOSING)
+            self.ending = self._gas()
         elif name == "transfer_to_person":
+            if self.caller.web:
+                return self._show_number(data["urgent"] == "yes")
             if data["urgent"] == "yes":
                 self.ending = Ending("on_call", "I'm connecting you to our on-call technician.")
             elif self.brain.b.office_open(self.brain.desk.now()):
@@ -182,7 +206,7 @@ class Talk:
             else:
                 return {"ok": False, "why": "The office is closed now. Offer to take a message."}
         elif name == "hang_up":
-            self.ending = Ending("done", f"Thanks for calling {self.brain.b.name}. Goodbye.")
+            self.ending = Ending("done", f"Thanks for {'writing to' if self.caller.web else 'calling'} {self.brain.b.name}. Goodbye.")
         else:
             try:
                 return getattr(self.brain.desk, name)(self.caller, **data)
@@ -190,3 +214,13 @@ class Talk:
                 log.exception("tool %s failed", name)
                 return {"ok": False, "why": "The diary did not answer. Offer to take a message."}
         return {"ok": True}
+
+    def _show_number(self, urgent: bool) -> dict:
+        b = self.brain.b
+        if urgent:
+            self.caller.sent_to = "urgent"
+            return {"ok": True, "say": f"Please call our on-call technician now: {shown(b.on_call_phone)}."}
+        if not b.office_open(self.brain.desk.now()):
+            return {"ok": False, "why": "The office is closed now. Offer to take a message."}
+        self.caller.sent_to = self.caller.sent_to or "passed to the office"
+        return {"ok": True, "say": f"You can reach the office now at {shown(b.office_phone)}."}

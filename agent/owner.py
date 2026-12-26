@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from html import escape as e
 from statistics import median
 
-from .business import clock
+from .business import clock, shown
 from .desk import Desk
 
 STYLE = """
@@ -17,7 +17,7 @@ header{display:flex;justify-content:space-between;align-items:baseline;gap:16px;
 header span,.soft{color:var(--soft)}.figures{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);
 border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:28px}.figures div{background:var(--card);padding:14px 18px}
 .figures b{display:block;font-size:28px;line-height:1.2;font-variant-numeric:tabular-nums}.two{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin-bottom:32px}
-.box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px}.row{padding:12px 0;border-top:1px solid var(--line)}
+.box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px}.trouble{margin:0 0 22px;border-color:var(--red);color:var(--red)}.row{padding:12px 0;border-top:1px solid var(--line)}
 .row:first-of-type{border-top:0;padding-top:0}.top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
 .tag{font-size:13px;font-weight:600;color:var(--copper);white-space:nowrap}.tag.alarm{color:var(--red)}.tag.good{color:var(--green)}
 a{color:inherit}button{font:inherit;font-size:14px;border:1px solid var(--line);background:none;border-radius:6px;padding:3px 10px;cursor:pointer}
@@ -37,8 +37,8 @@ def _when(stamp: str) -> str:
     return f"{t:%a} {t:%b} {t.day}, {clock(f'{t:%H:%M}')}"
 
 
-def _phone(p: str) -> str:
-    return f"({p[2:5]}) {p[5:8]}-{p[8:]}" if len(p) == 12 else p
+def _link(phone: str) -> str:
+    return f'<a href="tel:{e(phone)}">{e(shown(phone))}</a>' if phone.startswith("+") else "No number"
 
 
 def _tag(outcome: str) -> str:
@@ -46,7 +46,7 @@ def _tag(outcome: str) -> str:
     return f'<span class="tag{kind}">{e(outcome)}</span>'
 
 
-def owner_page(desk: Desk) -> str:
+def owner_page(desk: Desk, trouble: str = "") -> str:
     q = lambda sql, *a: desk.db.execute(sql, a).fetchall()
     now = desk.now()
     week = (now - timedelta(days=7)).isoformat(timespec="seconds")
@@ -58,12 +58,12 @@ def owner_page(desk: Desk) -> str:
                now.date().isoformat())
     wait = f"{median(waits) / 1000:.1f} s" if waits else "–"
     figures = "".join(f"<div><b>{n}</b>{t}</div>" for n, t in (
-        (len(calls), "calls in 7 days"), (booked, "visits booked"), (len(leads), "to call back"),
+        (len(calls), "calls and chats in 7 days"), (booked, "visits booked"), (len(leads), "to call back"),
         (wait, "until the first word")))
 
     lead_rows = "".join(
         f'<div class="row"><div class="top"><b>{e(l["name"]) or "No name"}</b>{_tag(l["why"])}</div>'
-        f'<div>{e(l["what"])}</div><div class="top soft"><span><a href="tel:{e(l["phone"])}">{e(_phone(l["phone"]))}</a>'
+        f'<div>{e(l["what"])}</div><div class="top soft"><span>{_link(l["phone"])}'
         f' · {_when(l["at"])}</span><form method="post" action="/owner/leads/{l["id"]}/done"><button>Done</button></form>'
         f"</div></div>" for l in leads) or '<p class="soft">Nobody is waiting for a call.</p>'
 
@@ -76,21 +76,22 @@ def owner_page(desk: Desk) -> str:
         diary += (f'<div class="row"><div class="top"><b>{clock(v["start"])} to {clock(v["end"])}</b>'
                   f'<span class="tag">{e(v["tech"])}</span></div>'
                   f'<div>{e(desk.b.services[v["service"]].label.capitalize())}.{note}</div>'
-                  f'<div class="soft">{e(v["name"])}, {e(v["street"])}, {e(v["zip"])} · {e(_phone(v["phone"]))}</div></div>')
+                  f'<div class="soft">{e(v["name"])}, {e(v["street"])}, {e(v["zip"])} · {e(shown(v["phone"]))}</div></div>')
 
     call_rows = ""
     for c in calls:
         lines = q("SELECT who, text FROM lines WHERE call_id = ? ORDER BY rowid", c["id"])
         first = next((l["text"] for l in lines if l["who"] == "caller"), "said nothing")
-        talk = "".join(f"<p><b>{'Caller' if l['who'] == 'caller' else 'Assistant'}</b>{e(l['text'])}</p>" for l in lines)
-        call_rows += (f'<details><summary><span>{_when(c["started"])}</span><span class="soft">{e(_phone(c["caller"]))}</span>'
+        people = {"caller": "Visitor" if c["caller"] == "website" else "Caller", "assistant": "Assistant"}
+        talk = "".join(f"<p><b>{people[l['who']]}</b>{e(l['text'])}</p>" for l in lines)
+        call_rows += (f'<details><summary><span>{_when(c["started"])}</span><span class="soft">{e(shown(c["caller"]))}</span>'
                       f'<span>{e(first)}</span>{_tag(c["outcome"])}</summary><div class="talk">{talk}</div></details>')
 
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Calls - {e(desk.b.name)}</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>{STYLE}</style></head><body><main>
 <header><h1>{e(desk.b.name)}</h1><span>{now:%A}, {now:%B} {now.day}, {clock(f'{now:%H:%M}')}</span></header>
-<div class="figures">{figures}</div>
+{f'<p class="box trouble">{e(trouble)}</p>' if trouble else ""}<div class="figures">{figures}</div>
 <div class="two"><section class="box"><h2>Call back</h2>{lead_rows}</section>
 <section class="box"><h2>Diary</h2>{diary or '<p class="soft">No visits yet.</p>'}</section></div>
-<section class="box"><h2>Calls</h2>{call_rows or '<p class="soft">No calls yet.</p>'}</section>
+<section class="box"><h2>Calls and chats</h2>{call_rows or '<p class="soft">No calls yet.</p>'}</section>
 </main></body></html>"""

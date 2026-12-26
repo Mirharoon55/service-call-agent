@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from agent.business import Business, clock as say_clock
-from agent.desk import Caller, Desk, tidy_phone
+from agent.desk import MAX_WRONG_CODES, Caller, Desk, tidy_phone
 
 WHO = dict(name="Ann Reed", street="12 Oak Street", zip="43201")
 
@@ -133,3 +133,20 @@ def test_small_things():
     assert tidy_phone("(614) 555-0142") == tidy_phone("+1 614 555 0142") == "+16145550142"
     assert tidy_phone("+44 20 7946 0000") is None
     assert [say_clock(t) for t in ("00:00", "08:30", "12:00", "13:00")] == ["12 AM", "8:30 AM", "12 PM", "1 PM"]
+
+
+def test_a_website_visitor_needs_the_visit_code(desk, caller):
+    code = book(desk, caller)["code"]
+    visitor = Caller("web-1", None, web=True)
+    assert not desk.my_visits(visitor, "43201")["ok"]
+    assert not desk.cancel_visit(visitor, code, "43202")["ok"]
+    assert desk.my_visits(visitor, "43201", code)["visits"][0]["code"] == code
+    assert desk.cancel_visit(visitor, code, "43201")["ok"]
+
+
+def test_guessing_visit_codes_stops(desk, caller):
+    code = book(desk, caller)["code"]
+    visitor = Caller("web-1", None, web=True)
+    for _ in range(MAX_WRONG_CODES):
+        assert not desk.my_visits(visitor, "43201", "0")["ok"]
+    assert not desk.my_visits(visitor, "43201", code)["ok"]

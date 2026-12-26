@@ -10,10 +10,10 @@ import re
 import secrets
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from .business import Business, Service, spoken
+from .business import Business, Service, Technician, spoken
 
 TABLES = """
 CREATE TABLE IF NOT EXISTS visits(
@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS visits(
 CREATE TABLE IF NOT EXISTS taken(
   tech TEXT NOT NULL, day TEXT NOT NULL, start TEXT NOT NULL,
   code TEXT NOT NULL REFERENCES visits(code), PRIMARY KEY(tech, day, start));
+-- What must still be written to a technician's own calendar. It is saved together with the visit, so a
+-- calendar that is down for an hour costs an hour and no visit.
+CREATE TABLE IF NOT EXISTS calendar_jobs(
+  id INTEGER PRIMARY KEY, code TEXT NOT NULL REFERENCES visits(code), what TEXT NOT NULL,
+  made_at TEXT NOT NULL, next_try TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
+-- When a technician is busy according to that calendar. Times are UTC.
+CREATE TABLE IF NOT EXISTS busy(tech TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS calls(
   id TEXT PRIMARY KEY, caller TEXT NOT NULL, started TEXT NOT NULL, ended TEXT,
   outcome TEXT NOT NULL DEFAULT 'open', route TEXT NOT NULL DEFAULT '', closing TEXT NOT NULL DEFAULT '');
@@ -37,6 +44,8 @@ CREATE INDEX IF NOT EXISTS lines_call ON lines(call_id);
 """
 
 NOT_FOUND = "No open visit matches this phone number and ZIP code. Offer to take a message for the office."
+NOT_FOUND_WEB = ("No open visit has this visit code and ZIP code. The code was given when the visit was booked. Without "
+                 "it, offer to take a message, or tell them to call the office.")
 
 
 @dataclass
@@ -51,6 +60,16 @@ class Caller:
     looked_up: bool = False
     message_taken: bool = False
     outside_area: str | None = None
+    web: bool = False          # the website chat: whatever number they type is only a claim
+    sent_to: str | None = None  # the chat gave them the number of a person: "urgent" or "passed to the office"
+    wrong_codes: int = 0
+
+
+MAX_WRONG_CODES = 5  # per chat; a visit code has 6 digits
+
+
+def utc(t: datetime) -> str:
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def tidy_phone(raw: str | None) -> str | None:
@@ -59,6 +78,11 @@ def tidy_phone(raw: str | None) -> str | None:
     if len(digits) == 11 and digits[0] == "1":
         digits = digits[1:]
     return f"+1{digits}" if len(digits) == 10 and digits[0] not in "01" else None
+
+
+def _typed_phone(said: list[str]) -> str | None:
+    found = (tidy_phone(m) for text in said for m in re.findall(r"\+?\d[\d\s().-]{8,}\d", text))
+    return next((p for p in found if p), None)
 
 
 class Desk:
@@ -81,15 +105,22 @@ class Desk:
         taken = {(r["tech"], r["start"]) for r in
                  self.db.execute("SELECT tech, start FROM taken WHERE day = ?", (day.isoformat(),))}
         weekday = f"{day:%a}".lower()
+        busy = self.db.execute("SELECT tech, start, end FROM busy").fetchall()
+
+        def away(t: Technician, start: str, end: str) -> bool:
+            a, b = utc(self.b.moment(day, start)), utc(self.b.moment(day, end))
+            return any(r["tech"] == t.name and r["start"] < b and r["end"] > a for r in busy)
+
         out = []
         for i in range(len(windows) - service.length + 1):
             start, end = windows[i]
-            if datetime.fromisoformat(f"{day} {start}").replace(tzinfo=self.b.zone) < earliest:
+            if self.b.moment(day, start) < earliest:
                 continue
             starts = [w[0] for w in windows[i:i + service.length]]
             techs = [t.name for t in self.b.technicians
                      if service.skill in t.skills and weekday in t.days
-                     and not any((t.name, s) in taken for s in starts)]
+                     and not any((t.name, s) in taken for s in starts)
+                     and not any(away(t, *w) for w in windows[i:i + service.length])]
             if techs:
                 out.append((start, end, starts, techs))
         return out
@@ -154,9 +185,11 @@ class Desk:
         open_visits = self._open_visits(number)
         for v in open_visits:
             if v["service"] == service and v["day"] == day.isoformat() and v["start"] == time[11:]:
-                return {"ok": False, "why": f"This visit is already in the diary, code {v['code']}."}
-        if len(open_visits) >= self.b.visits_per_phone:
-            return {"ok": False, "why": "This number already has the most visits we take by phone. Take a message."}
+                # The code opens the visit, so it goes only to the phone that the visit belongs to.
+                code = f", code {v['code']}" if number == tidy_phone(caller.phone) else ""
+                return {"ok": False, "why": f"This visit is already in the diary{code}."}
+        if max(len(open_visits), len(caller.booked)) >= self.b.visits_per_phone:
+            return {"ok": False, "why": "This number already has the most visits we take this way. Take a message."}
 
         slot = next((f for f in self._free(s, day) if f[0] == time[11:]), None)
         for tech in slot[3] if slot else []:
@@ -167,7 +200,7 @@ class Desk:
                 when = spoken(day, start, end)
                 return {"ok": True, "code": code, "when": when, "technician": tech,
                         "say": f"You're booked. {tech} will come on {when}, to {street}. "
-                               f"The price is ${s.price} {s.price_note}. Your visit code is {' '.join(code)}."}
+                               f"The price is ${s.price} {s.price_note}. Your visit code is {code if caller.web else ' '.join(code)}."}
         again = self.find_times(caller, service, zip)
         return {"ok": False, "why": "Someone just took that time. Offer another one.", "times": again.get("times", [])}
 
@@ -182,6 +215,7 @@ class Desk:
                  caller.call_id, self.now().isoformat(timespec="seconds")))
             self.db.executemany("INSERT INTO taken(tech,day,start,code) VALUES(?,?,?,?)",
                                 [(tech, day.isoformat(), w, code) for w in starts])
+            self._calendar_job("add", code, tech)
             self.db.execute("COMMIT")
             return code
         except sqlite3.IntegrityError:  # another call took the window a moment ago
@@ -192,17 +226,34 @@ class Desk:
                 self.db.execute("ROLLBACK")
             raise
 
+    def _calendar_job(self, what: str, code: str, tech: str) -> None:
+        if any(t.name == tech and t.calendar for t in self.b.technicians):
+            self.db.execute("INSERT INTO calendar_jobs(code, what, made_at, next_try) VALUES(?,?,?,?)",
+                            (code, what, utc(self.now()), utc(self.now())))
+
     def _open_visits(self, phone: str) -> list[sqlite3.Row]:
         now = self.now()
         rows = self.db.execute("SELECT * FROM visits WHERE phone = ? AND status = 'booked' AND day >= ?"
                                " ORDER BY day, start", (phone, now.date().isoformat())).fetchall()
         return [r for r in rows if (r["day"], r["end"]) > (now.date().isoformat(), now.strftime("%H:%M"))]
 
-    def my_visits(self, caller: Caller, zip: str) -> dict:
-        """The caller's number AND the ZIP code must fit. A phone number alone can be faked."""
-        rows = [r for r in self._open_visits(tidy_phone(caller.phone) or "") if r["zip"] == zip.strip()]
+    def _visits_of(self, caller: Caller, zip: str, code: str) -> list[sqlite3.Row]:
+        """On the phone the caller's number AND the ZIP code must fit: a phone number alone can be faked.
+        In the chat a number is only typed, so there it takes the visit code and the ZIP code."""
+        if not caller.web:
+            return [r for r in self._open_visits(tidy_phone(caller.phone) or "") if r["zip"] == zip.strip()]
+        if caller.wrong_codes >= MAX_WRONG_CODES:
+            return []
+        code = re.sub(r"\D", "", code)
+        visit = self.db.execute("SELECT phone FROM visits WHERE code = ? AND zip = ?", (code, zip.strip())).fetchone()
+        rows = [r for r in self._open_visits(visit["phone"]) if r["code"] == code] if visit else []
+        caller.wrong_codes += not rows
+        return rows
+
+    def my_visits(self, caller: Caller, zip: str, code: str = "") -> dict:
+        rows = self._visits_of(caller, zip, code)
         if not rows:
-            return {"ok": False, "why": NOT_FOUND}
+            return {"ok": False, "why": NOT_FOUND_WEB if caller.web else NOT_FOUND}
         caller.looked_up = True
         return {"ok": True, "visits": [
             {"code": r["code"], "service": self.b.services[r["service"]].label, "technician": r["tech"],
@@ -210,13 +261,13 @@ class Desk:
 
     def cancel_visit(self, caller: Caller, code: str, zip: str) -> dict:
         code = re.sub(r"\D", "", code)
-        row = next((r for r in self._open_visits(tidy_phone(caller.phone) or "")
-                    if r["zip"] == zip.strip() and r["code"] == code), None)
+        row = next((r for r in self._visits_of(caller, zip, code) if r["code"] == code), None)
         if not row:
-            return {"ok": False, "why": NOT_FOUND}
+            return {"ok": False, "why": NOT_FOUND_WEB if caller.web else NOT_FOUND}
         self.db.execute("BEGIN IMMEDIATE")
         self.db.execute("UPDATE visits SET status = 'cancelled' WHERE code = ?", (code,))
         self.db.execute("DELETE FROM taken WHERE code = ?", (code,))
+        self._calendar_job("remove", code, row["tech"])
         self.db.execute("COMMIT")
         caller.cancelled.append(code)
         when = spoken(date.fromisoformat(row["day"]), row["start"], row["end"])
@@ -240,9 +291,9 @@ class Desk:
     def _stamp(self) -> str:
         return self.now().isoformat(timespec="seconds")
 
-    def start_call(self, call_id: str, phone: str | None) -> None:
+    def start_call(self, call_id: str, phone: str | None, web: bool = False) -> None:
         self.db.execute("INSERT OR IGNORE INTO calls(id,caller,started) VALUES(?,?,?)",
-                        (call_id, phone or "hidden", self._stamp()))
+                        (call_id, phone or ("website" if web else "hidden"), self._stamp()))
 
     def line(self, call_id: str, who: str, text: str, wait_ms: int | None = None) -> None:
         self.db.execute("INSERT INTO lines VALUES(?,?,?,?,?)", (call_id, self._stamp(), who, text, wait_ms))
@@ -251,13 +302,16 @@ class Desk:
         """Every call ends with a result. One that leads to nothing becomes a lead for the office."""
         outcome = ("gas alarm" if reason == "gas" else "urgent" if reason == "on_call"
                    else "booked" if caller.booked else "cancelled a visit" if caller.cancelled
-                   else "message" if caller.message_taken else "passed to the office" if reason == "person"
+                   else "message" if caller.message_taken else caller.sent_to if caller.sent_to
+                   else "passed to the office" if reason == "person"
                    else "call back" if reason == "call_back" else "question" if reason == "done" else "hung up")
         if outcome in ("gas alarm", "urgent", "passed to the office", "call back", "hung up"):
             said = [r["text"] for r in self.db.execute(
                 "SELECT text FROM lines WHERE call_id = ? AND who = 'caller' ORDER BY rowid", (caller.call_id,))]
-            if said:
-                self.add_lead(caller.call_id, "", caller.phone or "hidden", " / ".join(said), outcome)
+            phone = caller.phone or (_typed_phone(said) if caller.web else None)
+            # Someone who leaves the chat without a number can't be called back; the chat itself is kept.
+            if said and (phone or not caller.web or outcome in ("gas alarm", "urgent")):
+                self.add_lead(caller.call_id, "", phone or "hidden", " / ".join(said), outcome)
         self.db.execute("UPDATE calls SET ended = ?, outcome = ?, route = ?, closing = ? WHERE id = ?",
                         (self._stamp(), outcome, reason or "", closing, caller.call_id))
         return outcome
