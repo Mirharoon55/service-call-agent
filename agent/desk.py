@@ -6,6 +6,7 @@ idea of the model ends as a refused request and never as a wrong visit in the di
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 import sqlite3
@@ -14,6 +15,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from .business import Business, Service, Technician, spoken
+from .texts import body
+
+log = logging.getLogger("agent")
 
 TABLES = """
 CREATE TABLE IF NOT EXISTS visits(
@@ -29,6 +33,10 @@ CREATE TABLE IF NOT EXISTS taken(
 -- calendar that is down for an hour costs an hour and no visit.
 CREATE TABLE IF NOT EXISTS calendar_jobs(
   id INTEGER PRIMARY KEY, code TEXT NOT NULL REFERENCES visits(code), what TEXT NOT NULL,
+  made_at TEXT NOT NULL, next_try TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
+-- Text messages that still have to go out after a booking or a cancellation.
+CREATE TABLE IF NOT EXISTS text_jobs(
+  id INTEGER PRIMARY KEY, code TEXT NOT NULL, phone TEXT NOT NULL, body TEXT NOT NULL,
   made_at TEXT NOT NULL, next_try TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
 -- When a technician is busy according to that calendar. Times are UTC.
 CREATE TABLE IF NOT EXISTS busy(tech TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL);
@@ -97,6 +105,7 @@ class Desk:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(TABLES)
+        self.text_jobs_on = False
 
     # ---------- free times ----------
 
@@ -218,6 +227,8 @@ class Desk:
             self.db.executemany("INSERT INTO taken(tech,day,start,code) VALUES(?,?,?,?)",
                                 [(tech, day.isoformat(), w, code) for w in starts])
             self._calendar_job("add", code, tech)
+            if not caller.web and phone == tidy_phone(caller.phone):  # a dictated number is only a claim
+                self._text_job("booked", code, s.key, day.isoformat(), start, end, phone)
             self.db.execute("COMMIT")
             return code
         except sqlite3.IntegrityError:  # another call took the window a moment ago
@@ -232,6 +243,26 @@ class Desk:
         if any(t.name == tech and t.calendar for t in self.b.technicians):
             self.db.execute("INSERT INTO calendar_jobs(code, what, made_at, next_try) VALUES(?,?,?,?)",
                             (code, what, utc(self.now()), utc(self.now())))
+
+    def _text_job(self, what: str, code: str, service: str, day: str, start: str, end: str,
+                  phone: str | None) -> None:
+        number = tidy_phone(phone)
+        if not self.text_jobs_on or not number:
+            return
+        try:
+            text = body(self.b, what, service, day, start, end, code)
+            now = utc(self.now())
+            self.db.execute("INSERT INTO text_jobs(code, phone, body, made_at, next_try) VALUES(?,?,?,?,?)",
+                            (code, number, text, now, now))
+        except Exception as e:  # a text never costs a visit
+            log.error("the text for a visit was not saved: %s", type(e).__name__)
+
+    def _may_text(self, caller: Caller, visit: sqlite3.Row) -> bool:
+        """Only a visit booked by phone, and only when its number has called us itself."""
+        call = self.db.execute("SELECT caller FROM calls WHERE id = ?", (visit["call_id"],)).fetchone()
+        if visit["call_id"].startswith("web-") or (call and call["caller"] == "website"):
+            return False
+        return not caller.web or bool(call and tidy_phone(call["caller"]) == visit["phone"])
 
     def _open_visits(self, phone: str) -> list[sqlite3.Row]:
         now = self.now()
@@ -270,6 +301,9 @@ class Desk:
         self.db.execute("UPDATE visits SET status = 'cancelled' WHERE code = ?", (code,))
         self.db.execute("DELETE FROM taken WHERE code = ?", (code,))
         self._calendar_job("remove", code, row["tech"])
+        self.db.execute("DELETE FROM text_jobs WHERE code = ?", (code,))  # a late "booked" would confuse
+        if self._may_text(caller, row):
+            self._text_job("cancelled", code, row["service"], row["day"], row["start"], row["end"], row["phone"])
         self.db.execute("COMMIT")
         caller.cancelled.append(code)
         when = spoken(date.fromisoformat(row["day"]), row["start"], row["end"])
@@ -327,4 +361,6 @@ class Desk:
         self.db.execute("DELETE FROM lines WHERE at < ?", (limit,))
         self.db.execute("DELETE FROM turn_times WHERE at < ?", (limit,))
         self.db.execute("DELETE FROM calls WHERE started < ?", (limit,))
+        self.db.execute("DELETE FROM text_jobs WHERE made_at < ?",
+                        (utc(self.now() - timedelta(days=self.b.keep_days)),))
         return self.db.execute("DELETE FROM leads WHERE at < ? AND done = 1", (limit,)).rowcount

@@ -105,6 +105,7 @@ Conversation Relay needs a paid Twilio account. It doesn't work on a trial accou
 | `DATABASE` | the SQLite file | `calls.db` |
 | `OWNER_PASSWORD` | without it the owner's page stays closed | |
 | `PUBLIC_URL`, `TWILIO_AUTH_TOKEN` | without them real calls are refused | |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `SMS_FROM` | with all three, a text message goes out after a booking or a cancellation made by phone | |
 | `CHAT` | `1` opens the website chat | off |
 | `CHAT_SITES` | the websites that may show the chat | only this server |
 | `CHATS_PER_HOUR`, `CHATS_PER_DAY` | new chats per visitor address in an hour, and for everyone in a day | `6`, `200` |
@@ -124,6 +125,7 @@ Conversation Relay needs a paid Twilio account. It doesn't work on a trial accou
 | `agent/call.py` | one phone call: interruptions, time limits, the ending |
 | `agent/chat.py` | one website chat, and the limits on new ones |
 | `agent/google_calendar.py` | reads busy times from Google and writes the visits |
+| `agent/texts.py` | sends the optional text message after a phone booking or cancellation |
 | `static/chat.js`, `static/chat.html` | the chat button for a website, and the chat window |
 | `agent/app.py` | the web server, the Twilio addresses, the owner's page |
 
@@ -135,8 +137,8 @@ Conversation Relay needs a paid Twilio account. It doesn't work on a trial accou
 - Behind a proxy on another machine, set `FORWARDED_ALLOW_IPS` to its address. Otherwise all visitors count as one address for the limit.
 - The two pictures show real answers from a free open model (NVIDIA Nemotron), with the clock set to a Monday morning. The code is made for Claude.
 - The price check knows the list, not the service: a price that belongs to another service would pass.
-- No text message goes out after a booking. The customer gets the visit code in the call or the chat.
-- Calls and chats older than `keep_days` are deleted when the server starts, and so are messages marked as done. Visits stay.
+- A text message goes out after a booking or a cancellation only when `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `SMS_FROM` are set, and only to the number that called; a number the caller only dictates gets none. It has no street address; the customer still gets the visit code in the call or the chat.
+- Calls and chats older than `keep_days` are deleted when the server starts, and so are messages marked as done and old text jobs. Visits stay.
 - Recording or writing down calls has its own law in many places. The greetings say that the text is kept; check what your place asks for.
 
 ## Licence

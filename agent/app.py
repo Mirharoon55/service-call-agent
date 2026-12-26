@@ -25,6 +25,7 @@ from .chat import MAX_TEXT, Chats, TooMany
 from .desk import Desk, tidy_phone
 from .google_calendar import Calendars
 from .owner import owner_page
+from .texts import Texts
 
 ROOT = Path(__file__).resolve().parent.parent
 TICKET_SECONDS = 60
@@ -55,7 +56,7 @@ class Tickets:
 
 
 def create_app(desk: Desk | None = None, brain: Brain | None = None,
-               google: httpx.AsyncClient | None = None) -> FastAPI:
+               google: httpx.AsyncClient | None = None, texts: httpx.AsyncClient | None = None) -> FastAPI:
     business = desk.b if desk else Business.load(os.getenv("BUSINESS_FILE", ROOT / "business.toml"))
     desk = desk or Desk(business, os.getenv("DATABASE", "calls.db"))
     tickets = Tickets()
@@ -69,6 +70,7 @@ def create_app(desk: Desk | None = None, brain: Brain | None = None,
     # The websites that may show the chat in a frame, separated by spaces.
     chat_sites = " ".join(["'self'", *os.getenv("CHAT_SITES", "").replace(",", " ").split()])
     calendars = Calendars(desk, os.getenv("GOOGLE_KEY_FILE", ""), google)
+    sms = Texts(desk, client=texts)
     chats: Chats | None = None
 
     @asynccontextmanager
@@ -81,12 +83,15 @@ def create_app(desk: Desk | None = None, brain: Brain | None = None,
         if calendars.on:
             await calendars.first_look()
             jobs.append(asyncio.create_task(calendars.run()))
+        if sms.on:
+            jobs.append(asyncio.create_task(sms.run()))
         yield
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
         await chats.close()
         await calendars.close()
+        await sms.close()
 
     app = FastAPI(title=f"Phone agent of {business.name}", lifespan=life, docs_url=None, redoc_url=None,
                   openapi_url=None)
